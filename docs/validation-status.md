@@ -11,7 +11,7 @@
 - Optional fixed-port private DNS relay (`dns_port`) and loopback-only SOCKS5 TCP/UDP egress proxy (`proxy_port`) binding outbound sockets dynamically via `IP_BOUND_IF` to each gateway's active `utunN` interface.
 - Existing resolver backup/restoration, cleanup after configuration failure, and journal-based interrupted-process recovery.
 
-Thirty-nine automated tests pass, including a synthetic OpenConnect subprocess that supplies a cookie over stdin, invokes the actual configuration hook, exercises DNS-derived routing and loopback SOCKS5 egress, and shuts down with temporary network state cleaned up. Network command effects are simulated; the test does not require administrator access. Static lint and formatting checks also pass.
+Forty-one automated tests pass, including a synthetic OpenConnect subprocess that supplies a cookie over stdin, invokes the actual configuration hook, exercises DNS-derived routing and loopback SOCKS5 egress, and shuts down with temporary network state cleaned up. Network command effects are simulated; the test does not require administrator access. Static lint and formatting checks also pass.
 
 ## Deployment observations
 

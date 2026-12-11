@@ -22,6 +22,7 @@ from dual_vpn_router.proxy import (
     CMD_UDP_ASSOCIATE,
     REP_ADDRESS_TYPE_NOT_SUPPORTED,
     REP_COMMAND_NOT_SUPPORTED,
+    REP_HOST_UNREACHABLE,
     REP_NETWORK_UNREACHABLE,
     REP_NOT_ALLOWED,
     REP_SUCCEEDED,
@@ -147,7 +148,7 @@ class LoopbackEgressProxy(unittest.TestCase):
         self.relay.tcp.server_close()
         self.close_echo()
 
-    def ip_owner(self, address):
+    def ip_owner(self, address, port=None):
         ip = ipaddress.IPv4Address(address)
         for gateway in self.gateways:
             if any(ip in ipaddress.IPv4Network(prefix) for prefix in gateway["routes"]):
@@ -155,9 +156,10 @@ class LoopbackEgressProxy(unittest.TestCase):
         for name, addrs in self.dns_resources.items():
             if address in addrs:
                 return name
-        for name, state in self.states.items():
-            if address in state.get("dns_servers", []):
-                return name
+        if port in (None, 53):
+            for name, state in self.states.items():
+                if address in state.get("dns_servers", []):
+                    return name
         return None
 
     def fake_dial_tcp(self, address, port, interface):
@@ -238,6 +240,44 @@ class LoopbackEgressProxy(unittest.TestCase):
         sock, code, _, _ = socks5_request(self.proxy.port, CMD_CONNECT, 0x04, "::1", 22)
         sock.close()
         self.assertEqual(code, REP_ADDRESS_TYPE_NOT_SUPPORTED)
+
+    def test_ignores_dns_additional_glue_and_handles_invalid_long_label(self):
+        # DNS referral with 0 Answer records and 1 Additional glue A record must not be dialed.
+        def referral_only(packet, server, interface, **kwargs):
+            response = packet[:2] + b"\x81\x80\0\x01\0\x00\0\x00\0\x01" + packet[12:]
+            return (
+                response
+                + b"\xc0\x0c\0\x01\0\x01\0\0\0\x3c\0\x04"
+                + socket.inet_aton("192.168.99.99")
+            )
+
+        self.relay.upstream = referral_only
+        sock, code, _, _ = socks5_request(
+            self.proxy.port, CMD_CONNECT, ATYP_DOMAIN, "erp.corp.example", 80
+        )
+        sock.close()
+        self.assertEqual(code, REP_HOST_UNREACHABLE)
+        self.assertFalse(self.tcp_calls)
+
+        # Owned suffix with >63-byte label must fail cleanly without crashing the handler thread.
+        bad_domain = ("a" * 64) + ".erp.corp.example"
+        sock, code, _, _ = socks5_request(self.proxy.port, CMD_CONNECT, ATYP_DOMAIN, bad_domain, 80)
+        sock.close()
+        self.assertEqual(code, REP_HOST_UNREACHABLE)
+
+    def test_gateway_dns_server_only_allowed_on_port_53_outside_routes(self):
+        self.states["b"]["dns_servers"] = ["10.20.30.53"]
+        sock, code, _, _ = socks5_request(
+            self.proxy.port, CMD_CONNECT, ATYP_IPV4, "10.20.30.53", 80
+        )
+        sock.close()
+        self.assertEqual(code, REP_NOT_ALLOWED)
+        sock, code, _, _ = socks5_request(
+            self.proxy.port, CMD_CONNECT, ATYP_IPV4, "10.20.30.53", 53
+        )
+        sock.close()
+        self.assertEqual(code, REP_SUCCEEDED)
+        self.assertEqual(self.tcp_calls[-1], ("10.20.30.53", 53, "utun81"))
 
     def test_udp_associate_forwards_owned_and_drops_unowned(self):
         udp_target = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

@@ -7,7 +7,8 @@ import socketserver
 import struct
 import threading
 
-from .dns import answer_addresses, build_query
+from .auth import is_fake_ip
+from .dns import answer_addresses, bind_interface, build_query, receive_exact
 from .dns import owner as dns_owner
 
 SOCKS5_VERSION = 5
@@ -44,19 +45,13 @@ class ProxyError(Exception):
 
 
 def is_private_resource_ip(address):
+    if is_fake_ip(address):
+        return False
     try:
         ip = ipaddress.IPv4Address(address)
     except ValueError:
         return False
     return any(ip in network for network in RFC1918)
-
-
-def bind_interface(sock, interface):
-    sock.setsockopt(
-        socket.IPPROTO_IP,
-        getattr(socket, "IP_BOUND_IF", 25),
-        socket.if_nametoindex(interface),
-    )
 
 
 def dial_tcp(address, port, interface, timeout=10, bind=True):
@@ -86,13 +81,7 @@ def open_udp(interface, bind=True):
 
 
 def recv_exact(sock, count):
-    result = bytearray()
-    while len(result) < count:
-        part = sock.recv(count - len(result))
-        if not part:
-            raise EOFError("Unexpected EOF on SOCKS5 stream.")
-        result.extend(part)
-    return bytes(result)
+    return receive_exact(sock, count)
 
 
 def pack_ipv4_addr(address, port):
@@ -196,14 +185,24 @@ class EgressProxy:
     @staticmethod
     def resolver_from_relay(relay):
         def resolve(domain):
-            response = relay.answer(build_query(domain))
+            try:
+                query = build_query(domain)
+            except (ValueError, UnicodeError):
+                return []
+            response = relay.answer(query)
             if not response or (response[3] & 15) != 0:
                 return []
-            return answer_addresses(response)
+            return answer_addresses(response, answers_only=True)
 
         return resolve
 
-    def resolve_target(self, atyp, host):
+    def _owner_for_ip(self, address, port):
+        try:
+            return self.ip_owner(address, port)
+        except TypeError:
+            return self.ip_owner(address)
+
+    def resolve_target(self, atyp, host, port=0):
         if atyp == ATYP_DOMAIN:
             domain = host.rstrip(".").lower()
             try:
@@ -211,7 +210,7 @@ class EgressProxy:
             except ValueError:
                 pass
             else:
-                return self.resolve_target(ATYP_IPV4, domain)
+                return self.resolve_target(ATYP_IPV4, domain, port)
             gateway_name = dns_owner(domain, self.gateways)
             if gateway_name is None:
                 raise ProxyError(
@@ -225,7 +224,7 @@ class EgressProxy:
             for address in self.resolve_domain(domain):
                 if not is_private_resource_ip(address):
                     continue
-                owner = self.ip_owner(address)
+                owner = self._owner_for_ip(address, port)
                 if owner not in (None, gateway_name):
                     continue
                 if address not in candidates:
@@ -241,7 +240,12 @@ class EgressProxy:
             return candidates[:4], state["interface"]
 
         if atyp == ATYP_IPV4:
-            gateway_name = self.ip_owner(host)
+            if not is_private_resource_ip(host):
+                raise ProxyError(
+                    REP_NOT_ALLOWED,
+                    "Destination IP must be an owned private IPv4 address.",
+                )
+            gateway_name = self._owner_for_ip(host, port)
             if gateway_name is None:
                 raise ProxyError(
                     REP_NOT_ALLOWED,
@@ -295,7 +299,7 @@ class EgressProxy:
             send_reply(client, REP_GENERAL_FAILURE)
             return
         try:
-            addresses, interface = self.resolve_target(atyp, host)
+            addresses, interface = self.resolve_target(atyp, host, port)
         except ProxyError as exc:
             send_reply(client, exc.code)
             return
@@ -387,7 +391,7 @@ class EgressProxy:
                     if not 1 <= port <= 65535:
                         continue
                     try:
-                        addresses, interface = self.resolve_target(atyp, host)
+                        addresses, interface = self.resolve_target(atyp, host, port)
                     except ProxyError:
                         continue
                     upstream = upstreams.get(interface)

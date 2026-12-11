@@ -191,30 +191,44 @@ class Daemon:
         with self.network_lock:
             return dict(self.states[name])
 
-    def ip_owner(self, address):
+    def _route_owners(self):
+        cached = getattr(self, "_cached_route_owners", None)
+        if cached is None:
+            cached = [
+                (ipaddress.IPv4Network(prefix), gateway["name"])
+                for gateway in self.config["gateways"]
+                for prefix in gateway["routes"]
+            ]
+            self._cached_route_owners = cached
+        return cached
+
+    def ip_owner(self, address, port=None):
         try:
             ip = ipaddress.IPv4Address(address)
         except ValueError:
             return None
+        for network, name in self._route_owners():
+            if ip in network:
+                return name
         with self.network_lock:
-            for gateway in self.config["gateways"]:
-                if any(ip in ipaddress.IPv4Network(prefix) for prefix in gateway["routes"]):
-                    return gateway["name"]
             for name, addresses in self.network.dns_resources.items():
                 if address in addresses:
                     return name
-            for name, state in self.states.items():
-                if address in state.get("dns_servers", []):
-                    return name
+            if port in (None, 53):
+                for name, state in self.states.items():
+                    if address in state.get("dns_servers", []):
+                        return name
         return None
 
     def status(self, overall="running", error=None):
+        with self.network_lock:
+            gateways_snapshot = {name: dict(state) for name, state in self.states.items()}
         data = {
             "state": overall,
             "pid": os.getpid(),
             "started": self.started,
             "dns_port": self.relay.port if self.relay is not None else None,
-            "gateways": self.states,
+            "gateways": gateways_snapshot,
             "error": error,
         }
         if getattr(self, "proxy", None) is not None:
@@ -428,9 +442,10 @@ class Daemon:
                     raise RuntimeError(
                         "Original VPN did not disconnect; network changes were stopped."
                     )
-            self.network.resolvers(self.config["gateways"], self.relay.port)
-            for name in self.states:
-                self.start(name)
+            with self.network_lock:
+                self.network.resolvers(self.config["gateways"], self.relay.port)
+                for name in self.states:
+                    self.start(name)
             self.status()
             while not self.stop:
                 if select.select([self.server], [], [], 0.5)[0]:

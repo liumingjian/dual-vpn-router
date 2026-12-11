@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 DEFAULT_CONFIG = Path.home() / ".config/dual-vpn-router/config.json"
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 DOMAIN = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\Z")
+FAKE_IP_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
 
 
 def _validate_port(config, key):
@@ -51,7 +52,12 @@ def validate(config):
             raise ValueError(f"{name}: configure explicit resource routes first.")
         for value in g["routes"]:
             net = ipaddress.ip_network(value, strict=True)
-            if net.version != 4 or net.prefixlen == 0 or not net.is_private:
+            if (
+                net.version != 4
+                or net.prefixlen == 0
+                or not net.is_private
+                or net.overlaps(FAKE_IP_NETWORK)
+            ):
                 raise ValueError(
                     f"{name}: only explicit private IPv4 resource routes are supported."
                 )

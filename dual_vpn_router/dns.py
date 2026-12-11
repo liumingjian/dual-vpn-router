@@ -37,7 +37,7 @@ def question_name(packet):
     return ".".join(labels).lower()
 
 
-def answer_addresses(packet):
+def answer_addresses(packet, answers_only=False):
     def skip_name(offset):
         for _ in range(128):
             if offset >= len(packet):
@@ -61,7 +61,8 @@ def answer_addresses(packet):
     offset, addresses = 12, []
     for _ in range(qd):
         offset = skip_name(offset) + 4
-    for _ in range(an + ns + ar):
+    count = an if answers_only else an + ns + ar
+    for _ in range(count):
         offset = skip_name(offset)
         if offset + 10 > len(packet):
             raise ValueError("Truncated DNS record header.")
@@ -108,15 +109,19 @@ def receive_exact(sock, count):
     return bytes(result)
 
 
+def bind_interface(sock, interface):
+    sock.setsockopt(
+        socket.IPPROTO_IP,
+        getattr(socket, "IP_BOUND_IF", 25),
+        socket.if_nametoindex(interface),
+    )
+
+
 def forward(packet, server, interface, tcp=False, port=53, bind=True):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(3)
         if bind:
-            sock.setsockopt(
-                socket.IPPROTO_IP,
-                getattr(socket, "IP_BOUND_IF", 25),
-                socket.if_nametoindex(interface),
-            )
+            bind_interface(sock, interface)
         sock.connect((server, port))
         if tcp:
             sock.sendall(struct.pack("!H", len(packet)) + packet)

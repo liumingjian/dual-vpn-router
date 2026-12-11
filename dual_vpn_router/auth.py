@@ -71,14 +71,21 @@ def parse_auth(text, gateway):
         ipaddress.IPv4Address(address)
         if is_fake_ip(address):
             raise ValueError(
-                f"Gateway address resolved to synthetic Fake-IP {address} (198.18.0.0/15)."
+                f"Gateway address resolved to synthetic Fake-IP {address} (198.18.0.0/15). "
+                "Add this gateway host to your local proxy's fake-ip-filter and direct/bypass rules."
             )
     return result
 
 
-def presented_key(url):
+def presented_key(url, address=None):
     parsed = urlsplit(url)
-    address = resolve_gateway(parsed.hostname)
+    if address is None:
+        address = resolve_gateway(parsed.hostname)
+    elif is_fake_ip(address):
+        raise RuntimeError(
+            f"Gateway {parsed.hostname} resolved to synthetic Fake-IP {address} (198.18.0.0/15). "
+            "Add this gateway host to your local proxy's fake-ip-filter and direct/bypass rules."
+        )
     with socket.create_connection((address, parsed.port or 443), timeout=10) as sock:
         with ssl._create_unverified_context().wrap_socket(
             sock, server_hostname=parsed.hostname
@@ -127,9 +134,11 @@ def authenticate(binary, gateway):
     else:
         hostname = urlsplit(gateway["url"]).hostname
         try:
-            resolve_gateway(hostname)
+            address = resolve_gateway(hostname)
         except socket.gaierror:
             pass
+        else:
+            command.append(f"--resolve={hostname}:{address}")
     if password is not None:
         command.append("--passwd-on-stdin")
     command.append(gateway["url"])

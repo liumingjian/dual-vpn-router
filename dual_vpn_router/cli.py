@@ -136,13 +136,19 @@ def _extract_host(value):
     return host.lower()
 
 
-def anyconnect_services():
-    listing = subprocess.run(["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True)
-    stdout = getattr(listing, "stdout", "") or ""
-    if listing.returncode != 0 or not stdout:
-        return []
+def anyconnect_services(list_output=None):
+    if list_output is None:
+        listing = subprocess.run(
+            ["/usr/sbin/scutil", "--nc", "list"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        list_output = getattr(listing, "stdout", "") or ""
+        if listing.returncode != 0 or not list_output:
+            return []
     services = []
-    for line in stdout.splitlines():
+    for line in list_output.splitlines():
         match = re.search(
             r"\(([^)]+)\)\s+([A-F0-9-]{36})\s+.*com\.cisco\.anyconnect[^\"]*\"([^\"]*)\"",
             line,
@@ -154,6 +160,7 @@ def anyconnect_services():
             ["/usr/sbin/scutil", "--nc", "show", service_id],
             capture_output=True,
             text=True,
+            timeout=15,
         )
         show_out = getattr(detail, "stdout", "") or ""
         remote_match = re.search(r"^\s*RemoteAddress\s*:\s*(\S+)", show_out, re.MULTILINE)
@@ -184,9 +191,11 @@ def parse_netstat_prefix(destination):
         except ValueError:
             return None
     parts = destination.split(".")
-    if len(parts) == 4 and all(p.isdigit() for p in parts):
+    if 1 <= len(parts) <= 4 and all(p.isdigit() for p in parts):
+        prefixlen = len(parts) * 8
+        padded = ".".join(parts + ["0"] * (4 - len(parts)))
         try:
-            return str(ipaddress.IPv4Network(f"{destination}/32", strict=True))
+            return str(ipaddress.IPv4Network(f"{padded}/{prefixlen}", strict=True))
         except ValueError:
             return None
     return None
@@ -195,7 +204,10 @@ def parse_netstat_prefix(destination):
 def existing_routes(netstat_output=None):
     if netstat_output is None:
         result = subprocess.run(
-            ["/usr/sbin/netstat", "-rn", "-f", "inet"], capture_output=True, text=True
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
         netstat_output = getattr(result, "stdout", "") or ""
     routes = {}
@@ -213,7 +225,12 @@ def existing_routes(netstat_output=None):
 
 
 def route_interface(address):
-    result = subprocess.run(["/sbin/route", "-n", "get", address], capture_output=True, text=True)
+    result = subprocess.run(
+        ["/sbin/route", "-n", "get", address],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     if result.returncode != 0:
         return None
     stdout = getattr(result, "stdout", "") or ""
@@ -267,16 +284,22 @@ def proxy_env_warnings(config, environ=None):
 
 
 def snapshot(path):
+    services_output = subprocess.run(
+        ["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True, timeout=15
+    ).stdout
     data = {
         "timestamp": time.time(),
-        "services": subprocess.run(
-            ["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True
-        ).stdout,
-        "anyconnect_services": anyconnect_services(),
+        "services": services_output,
+        "anyconnect_services": anyconnect_services(services_output),
         "routes": subprocess.run(
-            ["/usr/sbin/netstat", "-rn", "-f", "inet"], capture_output=True, text=True
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            capture_output=True,
+            text=True,
+            timeout=15,
         ).stdout,
-        "dns": subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout,
+        "dns": subprocess.run(
+            ["/usr/sbin/scutil", "--dns"], capture_output=True, text=True, timeout=15
+        ).stdout,
     }
     data["resolver_files"] = {
         str(resolver): {"content": resolver.read_text(), "mode": resolver.stat().st_mode & 0o777}
@@ -291,17 +314,7 @@ def snapshot(path):
 
 
 def connected_anyconnect():
-    import re
-
-    output = subprocess.run(
-        ["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True
-    ).stdout
-    result = []
-    for line in output.splitlines():
-        match = re.search(r"\(Connected\)\s+([A-F0-9-]{36}).*com\.cisco\.anyconnect", line)
-        if match:
-            result.append(match[1])
-    return result
+    return [service["id"] for service in anyconnect_services() if service["status"] == "Connected"]
 
 
 def up(args, config):
@@ -453,13 +466,18 @@ def doctor(args, config):
         except OSError:
             reachable = False
         if authorized:
-            add(
-                "egress_proxy",
-                reachable,
-                f"127.0.0.1:{proxy_port} listening"
-                if reachable
-                else f"127.0.0.1:{proxy_port} not reachable",
-            )
+            managed_port = (controller.get("proxy") or {}).get("port")
+            ok = managed_port == proxy_port and reachable
+            if managed_port != proxy_port:
+                detail = (
+                    f"controller status does not advertise proxy on 127.0.0.1:{proxy_port}"
+                    " (restart dvr to apply proxy_port)"
+                )
+            elif reachable:
+                detail = f"127.0.0.1:{proxy_port} listening"
+            else:
+                detail = f"127.0.0.1:{proxy_port} not reachable"
+            add("egress_proxy", ok, detail)
         else:
             add(
                 "egress_proxy",
@@ -541,7 +559,7 @@ def doctor(args, config):
                     )
                 try:
                     if gateway.get("trust", "system") == "presented":
-                        presented_key(gateway["url"])
+                        presented_key(gateway["url"], address=gateway_ip)
                     else:
                         with socket.create_connection(
                             (gateway_ip, url.port or 443), timeout=5

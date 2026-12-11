@@ -50,7 +50,7 @@ class Configuration(unittest.TestCase):
             validate(value)
 
     def test_defaults_not_inferred_and_urls_no_credentials(self):
-        for routes in (["0.0.0.0/0"], ["192.168.1.10/24"], ["::/0"]):
+        for routes in (["0.0.0.0/0"], ["192.168.1.10/24"], ["::/0"], ["198.18.0.0/15"]):
             value = config()
             value["gateways"][0]["routes"] = routes
             with self.assertRaises(ValueError):
@@ -110,7 +110,7 @@ class Authentication(unittest.TestCase):
         self.assertTrue(is_fake_ip("198.18.0.1"))
         self.assertTrue(is_fake_ip("198.19.255.254"))
         self.assertFalse(is_fake_ip("198.20.0.1"))
-        with self.assertRaisesRegex(ValueError, "Fake-IP"):
+        with self.assertRaisesRegex(ValueError, "fake-ip-filter"):
             parse_auth(
                 self.auth_text().replace(
                     "RESOLVE=''", "RESOLVE='vpn-b.example.invalid:198.18.3.132'"

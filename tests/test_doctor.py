@@ -52,6 +52,9 @@ class Doctor(unittest.TestCase):
         self.assertEqual(parse_netstat_prefix("10.20.30/24"), "10.20.30.0/24")
         self.assertEqual(parse_netstat_prefix("10.20/16"), "10.20.0.0/16")
         self.assertEqual(parse_netstat_prefix("10/8"), "10.0.0.0/8")
+        self.assertEqual(parse_netstat_prefix("192.168.3"), "192.168.3.0/24")
+        self.assertEqual(parse_netstat_prefix("172.16"), "172.16.0.0/16")
+        self.assertEqual(parse_netstat_prefix("10"), "10.0.0.0/8")
         self.assertEqual(parse_netstat_prefix("192.168.10.53"), "192.168.10.53/32")
         self.assertIsNone(parse_netstat_prefix("default"))
         self.assertIsNone(parse_netstat_prefix("link#12"))
@@ -163,6 +166,34 @@ class Doctor(unittest.TestCase):
             self.assertIn("utun9", checks["a:route:192.168.10.0/24"]["detail"])
             self.assertFalse(checks["egress_proxy"]["ok"])
             self.assertIn("already in use", checks["egress_proxy"]["detail"])
+
+            # Running controller that does not advertise proxy_port must fail even if port is open.
+            output = io.StringIO()
+            with (
+                patch(
+                    "dual_vpn_router.cli.status",
+                    return_value={
+                        "state": "running",
+                        "gateways": {"a": {"state": "connected", "interface": "utun8"}},
+                    },
+                ),
+                patch("dual_vpn_router.cli.platform.system", return_value="Darwin"),
+                patch("dual_vpn_router.cli.shutil.which", return_value="/synthetic/openconnect"),
+                patch("dual_vpn_router.cli.existing_routes", return_value={}),
+                patch("dual_vpn_router.cli.route_interface", return_value="utun8"),
+                patch("dual_vpn_router.cli.anyconnect_services", return_value=[]),
+                patch("dual_vpn_router.cli.proxy_env_warnings", return_value=[]),
+                patch(
+                    "dual_vpn_router.cli.subprocess.run",
+                    return_value=SimpleNamespace(returncode=0),
+                ),
+                contextlib.redirect_stdout(output),
+            ):
+                code = doctor(SimpleNamespace(probe=False, snapshot=None), cfg)
+            self.assertEqual(code, 1)
+            checks = {item["check"]: item for item in json.loads(output.getvalue())["checks"]}
+            self.assertFalse(checks["egress_proxy"]["ok"])
+            self.assertIn("does not advertise proxy", checks["egress_proxy"]["detail"])
 
     def test_doctor_warns_on_anyconnect_remote_address_mismatch(self):
         output = io.StringIO()
