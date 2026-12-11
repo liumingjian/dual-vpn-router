@@ -1,4 +1,5 @@
 import fcntl
+import ipaddress
 import json
 import os
 import select
@@ -14,6 +15,7 @@ from pathlib import Path
 from .config import validate
 from .dns import Relay
 from .network import Network, atomic_json
+from .proxy import EgressProxy
 
 
 def runtime_dir(uid):
@@ -155,21 +157,86 @@ class Daemon:
         self.states = {g["name"]: {"state": "starting"} for g in self.config["gateways"]}
         self.stop = False
         self.network_lock = threading.RLock()
-        self.relay = Relay(
-            self.config["gateways"],
-            lambda name: dict(self.states[name]),
-            on_response=self.dns_response,
-        )
+        self.relay = None
+        self.proxy = None
+        try:
+            self.relay = Relay(
+                self.config["gateways"],
+                self.gateway_state,
+                on_response=self.dns_response,
+                port=self.config.get("dns_port") or 0,
+            )
+            if self.config.get("proxy_port") is not None:
+                self.proxy = EgressProxy(
+                    self.config["gateways"],
+                    self.gateway_state,
+                    self.ip_owner,
+                    EgressProxy.resolver_from_relay(self.relay),
+                    port=self.config["proxy_port"],
+                )
+        except BaseException:
+            if self.proxy is not None:
+                self.proxy.server.server_close()
+            if self.relay is not None:
+                self.relay.udp.server_close()
+                self.relay.tcp.server_close()
+            self.server.close()
+            self.socket_path.unlink(missing_ok=True)
+            fcntl.flock(self.lock, fcntl.LOCK_UN)
+            self.lock.close()
+            raise
         self.started = time.time()
 
+    def gateway_state(self, name):
+        with self.network_lock:
+            return dict(self.states[name])
+
+    def _route_owners(self):
+        cached = getattr(self, "_cached_route_owners", None)
+        if cached is None:
+            cached = [
+                (ipaddress.IPv4Network(prefix), gateway["name"])
+                for gateway in self.config["gateways"]
+                for prefix in gateway["routes"]
+            ]
+            self._cached_route_owners = cached
+        return cached
+
+    def ip_owner(self, address, port=None):
+        try:
+            ip = ipaddress.IPv4Address(address)
+        except ValueError:
+            return None
+        for network, name in self._route_owners():
+            if ip in network:
+                return name
+        with self.network_lock:
+            for name, addresses in self.network.dns_resources.items():
+                if address in addresses:
+                    return name
+            if port in (None, 53):
+                for name, state in self.states.items():
+                    if address in state.get("dns_servers", []):
+                        return name
+        return None
+
     def status(self, overall="running", error=None):
+        with self.network_lock:
+            gateways_snapshot = {name: dict(state) for name, state in self.states.items()}
         data = {
             "state": overall,
             "pid": os.getpid(),
             "started": self.started,
-            "gateways": self.states,
+            "dns_port": self.relay.port if self.relay is not None else None,
+            "gateways": gateways_snapshot,
             "error": error,
         }
+        if getattr(self, "proxy", None) is not None:
+            data["proxy"] = {
+                "type": "socks5",
+                "host": "127.0.0.1",
+                "port": self.proxy.port,
+            }
         atomic_json(self.directory / "status.json", data, self.uid)
 
     def start(self, name):
@@ -347,6 +414,8 @@ class Daemon:
         self.status("starting")
         try:
             self.relay.start()
+            if getattr(self, "proxy", None) is not None:
+                self.proxy.start()
             for service in self.previous_services:
                 import re
 
@@ -373,9 +442,10 @@ class Daemon:
                     raise RuntimeError(
                         "Original VPN did not disconnect; network changes were stopped."
                     )
-            self.network.resolvers(self.config["gateways"], self.relay.port)
-            for name in self.states:
-                self.start(name)
+            with self.network_lock:
+                self.network.resolvers(self.config["gateways"], self.relay.port)
+                for name in self.states:
+                    self.start(name)
             self.status()
             while not self.stop:
                 if select.select([self.server], [], [], 0.5)[0]:
@@ -401,6 +471,8 @@ class Daemon:
                 for state in self.states.values():
                     state["state"] = "stopped"
                 errors = self.network.cleanup()
+            if getattr(self, "proxy", None) is not None:
+                self.proxy.close()
             self.relay.close()
             flush_dns()
             self.server.close()

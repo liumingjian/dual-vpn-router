@@ -1,17 +1,21 @@
 import argparse
+import ipaddress
 import json
 import os
 import platform
+import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from .auth import authenticate, presented_key
+from .auth import authenticate, presented_key, resolve_gateway
 from .config import DEFAULT_CONFIG, load, save
 from .network import atomic_json
 from .runtime import Daemon, hook, recover, request, runtime_dir
@@ -92,6 +96,10 @@ def init(args):
     ):
         raise ValueError("An option refers to an undefined gateway.")
     config = {"gateways": []}
+    if args.dns_port is not None:
+        config["dns_port"] = args.dns_port
+    if args.proxy_port is not None:
+        config["proxy_port"] = args.proxy_port
     for name, urls in gateways.items():
         if len(urls) != 1 or len(usernames.get(name, [])) > 1:
             raise ValueError("Specify one URL and username per gateway.")
@@ -116,16 +124,182 @@ def init(args):
     print(f"Created {args.config}. No password was requested or stored.")
 
 
+def _extract_host(value):
+    value = (value or "").strip()
+    if not value:
+        return ""
+    if "://" in value:
+        return (urlsplit(value).hostname or "").lower()
+    host = value.split("/", 1)[0]
+    if ":" in host and host.count(":") == 1:
+        host = host.split(":", 1)[0]
+    return host.lower()
+
+
+def anyconnect_services(list_output=None):
+    if list_output is None:
+        listing = subprocess.run(
+            ["/usr/sbin/scutil", "--nc", "list"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        list_output = getattr(listing, "stdout", "") or ""
+        if listing.returncode != 0 or not list_output:
+            return []
+    services = []
+    for line in list_output.splitlines():
+        match = re.search(
+            r"\(([^)]+)\)\s+([A-F0-9-]{36})\s+.*com\.cisco\.anyconnect[^\"]*\"([^\"]*)\"",
+            line,
+        )
+        if not match:
+            continue
+        state, service_id, name = match[1], match[2], match[3]
+        detail = subprocess.run(
+            ["/usr/sbin/scutil", "--nc", "show", service_id],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        show_out = getattr(detail, "stdout", "") or ""
+        remote_match = re.search(r"^\s*RemoteAddress\s*:\s*(\S+)", show_out, re.MULTILINE)
+        services.append(
+            {
+                "id": service_id,
+                "name": name,
+                "status": state,
+                "remote_address": remote_match[1] if remote_match else None,
+            }
+        )
+    return services
+
+
+def parse_netstat_prefix(destination):
+    if not destination or destination in ("default", "Destination"):
+        return None
+    if "/" in destination:
+        addr, sep, prefixlen = destination.partition("/")
+        if not sep or not prefixlen.isdigit():
+            return None
+        parts = addr.split(".")
+        if not 1 <= len(parts) <= 4 or not all(p.isdigit() for p in parts):
+            return None
+        padded = ".".join(parts + ["0"] * (4 - len(parts)))
+        try:
+            return str(ipaddress.IPv4Network(f"{padded}/{prefixlen}", strict=False))
+        except ValueError:
+            return None
+    parts = destination.split(".")
+    if 1 <= len(parts) <= 4 and all(p.isdigit() for p in parts):
+        prefixlen = len(parts) * 8
+        padded = ".".join(parts + ["0"] * (4 - len(parts)))
+        try:
+            return str(ipaddress.IPv4Network(f"{padded}/{prefixlen}", strict=True))
+        except ValueError:
+            return None
+    return None
+
+
+def existing_routes(netstat_output=None):
+    if netstat_output is None:
+        result = subprocess.run(
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        netstat_output = getattr(result, "stdout", "") or ""
+    routes = {}
+    for line in netstat_output.splitlines():
+        fields = line.split()
+        if len(fields) < 4:
+            continue
+        destination, _, flags, interface = fields[0], fields[1], fields[2], fields[3]
+        if "I" in flags:
+            continue
+        prefix = parse_netstat_prefix(destination)
+        if prefix:
+            routes.setdefault(prefix, set()).add(interface)
+    return routes
+
+
+def route_interface(address):
+    result = subprocess.run(
+        ["/sbin/route", "-n", "get", address],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if result.returncode != 0:
+        return None
+    stdout = getattr(result, "stdout", "") or ""
+    match = re.search(r"^\s*interface:\s*(\S+)", stdout, re.MULTILINE)
+    return match[1] if match else None
+
+
+def proxy_env_warnings(config, environ=None):
+    env = os.environ if environ is None else environ
+    active_proxies = [
+        key
+        for key in (
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+        )
+        if env.get(key)
+    ]
+    if not active_proxies or config.get("proxy_port"):
+        return []
+    raw_no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
+    entries = [item.strip().lower() for item in raw_no_proxy.split(",") if item.strip()]
+    if "*" in entries:
+        return []
+
+    def covered(domain):
+        for item in entries:
+            normalized = item.lstrip(".")
+            if domain == normalized or domain.endswith("." + normalized):
+                return True
+        return False
+
+    uncovered = [
+        domain
+        for gateway in config.get("gateways", [])
+        for domain in gateway.get("domains", [])
+        if not covered(domain)
+    ]
+    if not uncovered:
+        return []
+    return [
+        "Shell proxy environment variables are active ("
+        + ", ".join(active_proxies)
+        + ") without NO_PROXY coverage for: "
+        + ", ".join(uncovered)
+        + ". Either add them to NO_PROXY or enable proxy_port so local proxy tools route private traffic through dvr."
+    ]
+
+
 def snapshot(path):
+    services_output = subprocess.run(
+        ["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True, timeout=15
+    ).stdout
     data = {
         "timestamp": time.time(),
-        "services": subprocess.run(
-            ["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True
-        ).stdout,
+        "services": services_output,
+        "anyconnect_services": anyconnect_services(services_output),
         "routes": subprocess.run(
-            ["/usr/sbin/netstat", "-rn", "-f", "inet"], capture_output=True, text=True
+            ["/usr/sbin/netstat", "-rn", "-f", "inet"],
+            capture_output=True,
+            text=True,
+            timeout=15,
         ).stdout,
-        "dns": subprocess.run(["/usr/sbin/scutil", "--dns"], capture_output=True, text=True).stdout,
+        "dns": subprocess.run(
+            ["/usr/sbin/scutil", "--dns"], capture_output=True, text=True, timeout=15
+        ).stdout,
     }
     data["resolver_files"] = {
         str(resolver): {"content": resolver.read_text(), "mode": resolver.stat().st_mode & 0o777}
@@ -140,17 +314,7 @@ def snapshot(path):
 
 
 def connected_anyconnect():
-    import re
-
-    output = subprocess.run(
-        ["/usr/sbin/scutil", "--nc", "list"], capture_output=True, text=True
-    ).stdout
-    result = []
-    for line in output.splitlines():
-        match = re.search(r"\(Connected\)\s+([A-F0-9-]{36}).*com\.cisco\.anyconnect", line)
-        if match:
-            result.append(match[1])
-    return result
+    return [service["id"] for service in anyconnect_services() if service["status"] == "Connected"]
 
 
 def up(args, config):
@@ -292,8 +456,66 @@ def doctor(args, config):
         if authorized
         else "Starting network management needs local sudo authorization; doctor does not request it.",
     )
+    routes_table = existing_routes() if config.get("gateways") else {}
+    proxy_port = config.get("proxy_port")
+    if proxy_port is not None:
+        reachable = False
+        try:
+            with socket.create_connection(("127.0.0.1", proxy_port), timeout=2):
+                reachable = True
+        except OSError:
+            reachable = False
+        if authorized:
+            managed_port = (controller.get("proxy") or {}).get("port")
+            ok = managed_port == proxy_port and reachable
+            if managed_port != proxy_port:
+                detail = (
+                    f"controller status does not advertise proxy on 127.0.0.1:{proxy_port}"
+                    " (restart dvr to apply proxy_port)"
+                )
+            elif reachable:
+                detail = f"127.0.0.1:{proxy_port} listening"
+            else:
+                detail = f"127.0.0.1:{proxy_port} not reachable"
+            add("egress_proxy", ok, detail)
+        else:
+            add(
+                "egress_proxy",
+                not reachable,
+                f"127.0.0.1:{proxy_port} already in use"
+                if reachable
+                else f"127.0.0.1:{proxy_port} available",
+            )
     for gateway in config["gateways"]:
         name = gateway["name"]
+        gateway_state = controller.get("gateways", {}).get(name, {})
+        managed_iface = (
+            gateway_state.get("interface")
+            if authorized and gateway_state.get("state") == "connected"
+            else None
+        )
+        for prefix in gateway.get("routes", []):
+            normalized = str(ipaddress.IPv4Network(prefix))
+            if managed_iface:
+                actual = route_interface(str(ipaddress.IPv4Network(normalized).network_address))
+                add(
+                    f"{name}:route:{normalized}",
+                    actual == managed_iface,
+                    f"via {actual} (managed)"
+                    if actual == managed_iface
+                    else f"routes via {actual} instead of managed {managed_iface}"
+                    if actual
+                    else "route not found",
+                )
+            else:
+                conflicts = routes_table.get(normalized, set())
+                add(
+                    f"{name}:route:{normalized}",
+                    not conflicts,
+                    "existing route on " + ", ".join(sorted(conflicts))
+                    if conflicts
+                    else "available",
+                )
         for domain in gateway.get("domains", []):
             path = Path("/etc/resolver") / domain
             existing = path.exists()
@@ -312,28 +534,47 @@ def doctor(args, config):
                 else "available",
             )
         if args.probe:
+            url = urlsplit(gateway["url"])
+            gateway_ip = None
             try:
-                if gateway.get("trust", "system") == "presented":
-                    presented_key(gateway["url"])
+                gateway_ip = resolve_gateway(url.hostname)
+                add(name + ":gateway_dns", True, gateway_ip)
+            except RuntimeError as exc:
+                add(name + ":gateway_dns", False, str(exc))
+            except OSError as exc:
+                add(name + ":gateway_dns", False, type(exc).__name__)
+            if gateway_ip is not None:
+                gw_iface = route_interface(gateway_ip)
+                if gw_iface and gw_iface.startswith("utun"):
+                    add(
+                        name + ":gateway_route",
+                        False,
+                        f"Gateway {gateway_ip} routes via {gw_iface}; exclude it from local TUN/proxy routes so VPN traffic uses the physical interface.",
+                    )
                 else:
-                    import ssl
-                    from urllib.parse import urlsplit
-
-                    url = urlsplit(gateway["url"])
-                    with socket.create_connection(
-                        (url.hostname, url.port or 443), timeout=5
-                    ) as sock:
-                        with ssl.create_default_context().wrap_socket(
-                            sock, server_hostname=url.hostname
-                        ):
-                            pass
-                add(
-                    name + ":gateway_tls",
-                    True,
-                    "Handshake succeeded using configured trust policy; not authenticated.",
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                add(name + ":gateway_tls", False, type(exc).__name__)
+                    add(
+                        name + ":gateway_route",
+                        True,
+                        f"{gateway_ip} via {gw_iface}" if gw_iface else gateway_ip,
+                    )
+                try:
+                    if gateway.get("trust", "system") == "presented":
+                        presented_key(gateway["url"], address=gateway_ip)
+                    else:
+                        with socket.create_connection(
+                            (gateway_ip, url.port or 443), timeout=5
+                        ) as sock:
+                            with ssl.create_default_context().wrap_socket(
+                                sock, server_hostname=url.hostname
+                            ):
+                                pass
+                    add(
+                        name + ":gateway_tls",
+                        True,
+                        "Handshake succeeded using configured trust policy; not authenticated.",
+                    )
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    add(name + ":gateway_tls", False, type(exc).__name__)
             for index, probe in enumerate(gateway.get("probes", [])):
                 try:
                     result = probe_resource(probe)
@@ -346,7 +587,20 @@ def doctor(args, config):
                     False,
                     "No representative service probe is configured; application access remains unverified.",
                 )
+    warnings = proxy_env_warnings(config)
+    services = anyconnect_services()
+    for service in services:
+        name_host = _extract_host(service["name"])
+        remote_host = _extract_host(service.get("remote_address") or "")
+        if name_host and remote_host and "." in name_host and name_host != remote_host:
+            warnings.append(
+                f"AnyConnect service {service['name']!r} ({service['status']}) actually connects to RemoteAddress {service['remote_address']!r}."
+            )
     result = {"checks": checks, "controller": controller}
+    if warnings:
+        result["warnings"] = warnings
+    if services:
+        result["anyconnect"] = services
     if args.snapshot:
         result["snapshot"] = str(snapshot(args.snapshot))
     print(json.dumps(result, indent=2))
@@ -363,6 +617,8 @@ def parser():
     for name in ("gateway", "route", "domain", "username", "tcp", "http"):
         init_p.add_argument("--" + name, action="append", default=[], metavar="NAME=VALUE")
     init_p.add_argument("--trust-presented", action="store_true")
+    init_p.add_argument("--dns-port", type=int, default=None)
+    init_p.add_argument("--proxy-port", type=int, default=None)
     up_p = sub.add_parser("up", help="Authenticate locally and start background management")
     up_p.add_argument("--replace-anyconnect", action="store_true")
     sub.add_parser("down", help="Stop managed sessions and recover owned network state")

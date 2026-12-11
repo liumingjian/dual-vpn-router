@@ -1,5 +1,6 @@
 import getpass
 import hashlib
+import ipaddress
 import os
 import re
 import select
@@ -18,6 +19,24 @@ FIELDS = {"COOKIE", "HOST", "CONNECT_URL", "FINGERPRINT", "RESOLVE"}
 FINGERPRINT = re.compile(
     r"(?:sha256:[0-9a-fA-F]{64}|sha1:[0-9a-fA-F]{40}|pin-sha256:[A-Za-z0-9+/]{43}=)\Z"
 )
+FAKE_IP_NETWORK = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def is_fake_ip(address):
+    try:
+        return ipaddress.IPv4Address(address) in FAKE_IP_NETWORK
+    except ValueError:
+        return False
+
+
+def resolve_gateway(hostname):
+    address = socket.gethostbyname(hostname)
+    if is_fake_ip(address):
+        raise RuntimeError(
+            f"Gateway {hostname} resolved to synthetic Fake-IP {address} (198.18.0.0/15). "
+            "Add this gateway host to your local proxy's fake-ip-filter and direct/bypass rules."
+        )
+    return address
 
 
 def parse_auth(text, gateway):
@@ -47,17 +66,26 @@ def parse_auth(text, gateway):
     result["CONNECT_URL"] = connect_url
     if result.get("RESOLVE"):
         host, sep, address = result["RESOLVE"].partition(":")
-        import ipaddress
-
         if not sep or host != configured.hostname:
             raise ValueError("Invalid gateway address mapping.")
         ipaddress.IPv4Address(address)
+        if is_fake_ip(address):
+            raise ValueError(
+                f"Gateway address resolved to synthetic Fake-IP {address} (198.18.0.0/15). "
+                "Add this gateway host to your local proxy's fake-ip-filter and direct/bypass rules."
+            )
     return result
 
 
-def presented_key(url):
+def presented_key(url, address=None):
     parsed = urlsplit(url)
-    address = socket.gethostbyname(parsed.hostname)
+    if address is None:
+        address = resolve_gateway(parsed.hostname)
+    elif is_fake_ip(address):
+        raise RuntimeError(
+            f"Gateway {parsed.hostname} resolved to synthetic Fake-IP {address} (198.18.0.0/15). "
+            "Add this gateway host to your local proxy's fake-ip-filter and direct/bypass rules."
+        )
     with socket.create_connection((address, parsed.port or 443), timeout=10) as sock:
         with ssl._create_unverified_context().wrap_socket(
             sock, server_hostname=parsed.hostname
@@ -103,6 +131,14 @@ def authenticate(binary, gateway):
     if gateway.get("trust", "system") == "presented":
         fingerprint, resolve = presented_key(gateway["url"])
         command.extend(["--servercert=" + fingerprint, "--resolve=" + resolve])
+    else:
+        hostname = urlsplit(gateway["url"]).hostname
+        try:
+            address = resolve_gateway(hostname)
+        except socket.gaierror:
+            pass
+        else:
+            command.append(f"--resolve={hostname}:{address}")
     if password is not None:
         command.append("--passwd-on-stdin")
     command.append(gateway["url"])
