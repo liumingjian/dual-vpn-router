@@ -84,6 +84,35 @@ You can also run `dvr init` to create a configuration interactively. Its wizard 
 | `replace_resolvers` | Defaults to `false`. Set to `true` to back up, temporarily replace, and later restore an existing `/etc/resolver/<domain>` file. Symlinks remain conflicts. |
 | `probes` | Representative internal services to check. A TCP probe needs `kind`, `host`, and `port`; an HTTP probe needs `kind` and `url`. See the examples. |
 
+Optional top-level fields in `config.json`:
+
+| Field | Meaning |
+| --- | --- |
+| `dns_port` | Optional fixed localhost UDP/TCP port (`1024`-`65535`) for the private DNS relay. Omit to let macOS choose an ephemeral port. |
+| `proxy_port` | Optional localhost-only (`127.0.0.1`) SOCKS5 egress proxy port (`1024`-`65535`). Routes only destinations owned by configured gateways (`routes`, DNS-derived hosts, gateway `dns_servers`, and `domains`) over each gateway's live `utunN` interface via `IP_BOUND_IF`, automatically following reconnects and multi-gateway topologies without hardcoding `utun` names. |
+
+### Coexisting with local proxy / TUN tools (Clash / Mihomo, Surge, etc.)
+
+Local proxy tools with TUN mode or Fake-IP DNS often bind `DIRECT` sockets to the physical interface (bypassing VPN routes) or intercept gateway hostnames with `198.18.0.0/15` synthetic addresses:
+
+1. **Bypass the VPN gateway itself**: add your VPN gateway hostname to your proxy's `fake-ip-filter` and direct/bypass rules, and exclude the gateway's real IP from TUN routes so OpenConnect connects over your physical interface. `dvr up` and `dvr doctor --probe` refuse Fake-IP (`198.18.0.0/15`) gateway resolution and warn if the gateway IP routes through a `utun` interface.
+2. **Avoid hardcoding `utunN` for private traffic**: set top-level `"proxy_port": 10808` (and optionally `"dns_port": 10053`) in `~/.config/dual-vpn-router/config.json`, then point your local proxy tool's private-resource outbound at `127.0.0.1:10808` (`socks5`, `udp: true`) instead of a hardcoded `interface-name: utun8`. For example, in a Mihomo / Clash override:
+
+```yaml
+proxies:
+  - name: DVR-LOCAL
+    type: socks5
+    server: 127.0.0.1
+    port: 10808
+    udp: true
+dns:
+  nameserver-policy:
+    erp.corp.example:
+      - 127.0.0.1:10053
+```
+
+Because `dvr` resolves each gateway's active `utunN` dynamically on every connection, this works across reboots, reconnects, multiple gateways, and different Macs. Unowned public destinations are refused (`0x02`) so the loopback proxy cannot be used as an open Internet proxy.
+
 To use a different file, put `--config` before the command:
 
 ```sh
@@ -132,7 +161,10 @@ Gateway authentication expiry is reported as `authentication_required`. Run `dvr
 | Certificate verification fails | Check the gateway URL and the deployment's `trust` policy. Use `presented` only when your shared configuration explicitly calls for trusting the offered certificate. |
 | An existing resolver owns a domain | Inspect `/etc/resolver/<domain>`. If the tool should temporarily own that domain, set that gateway's `replace_resolvers` to `true`; it saves the original for restoration. |
 | A route conflict is reported | Stop the VPN or network tool that owns the conflicting route, then retry. The CLI preserves existing routes instead of replacing them. |
-| Tunnel is connected but a service fails | Check that its network is in `routes` and its private hostname is in `domains`. Run `dvr doctor --probe` and inspect the individual results. |
+| Gateway resolves to Fake-IP (`198.18.0.0/15`) | Add the gateway hostname to your local proxy's `fake-ip-filter` and direct/bypass list, then re-run `dvr doctor --probe`. |
+| Gateway IP routes via a `utun` interface | Exclude the gateway's real IP from your local proxy's TUN route table so OpenConnect uses the physical interface instead of looping through TUN. |
+| AnyConnect service name differs from `RemoteAddress` | `dvr doctor` inspects `scutil --nc show` and warns when a Cisco service's display label points to a different real `RemoteAddress`. Configure `dvr` with the real `RemoteAddress` gateway. |
+| Tunnel is connected but a service fails | Check that its network is in `routes` and its private hostname is in `domains`. Run `dvr doctor --probe` and inspect the individual results. If your browser or shell routes through a local proxy, enable `proxy_port` or add private domains to `NO_PROXY`. |
 | Controller stopped unexpectedly | Run `dvr down` to recover journaled network state, inspect any reported conflict, then reconnect. |
 
 The implementation supports IPv4 VPN routes and IPv4 DNS upstreams. Private DNS responses can add host routes for applications outside the explicit resource prefixes. These routes last until controller shutdown and are retained across reconnects. The tool does not configure IPv6 VPN routes or manage Clash settings. Sleep/wake and crash recovery have automated coverage where noted, but have not been verified in the deployed environment.

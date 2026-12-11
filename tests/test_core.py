@@ -12,11 +12,17 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from dual_vpn_router.auth import parse_auth
+from dual_vpn_router.auth import (
+    authenticate,
+    is_fake_ip,
+    parse_auth,
+    presented_key,
+    resolve_gateway,
+)
 from dual_vpn_router.config import save, validate
-from dual_vpn_router.dns import Relay, forward, receive_exact
+from dual_vpn_router.dns import Relay, build_query, forward, question_name, receive_exact
 from dual_vpn_router.network import Network
 from dual_vpn_router.runtime import Daemon
 
@@ -62,6 +68,22 @@ class Configuration(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 save(path, config())
 
+    def test_optional_ports_validated(self):
+        value = config()
+        value["dns_port"] = 10053
+        value["proxy_port"] = 10808
+        self.assertEqual(validate(value)["proxy_port"], 10808)
+        for bad in (80, 70000, True, "10808"):
+            value = config()
+            value["proxy_port"] = bad
+            with self.assertRaises(ValueError):
+                validate(value)
+        value = config()
+        value["dns_port"] = 10808
+        value["proxy_port"] = 10808
+        with self.assertRaisesRegex(ValueError, "different ports"):
+            validate(value)
+
 
 class Authentication(unittest.TestCase):
     def auth_text(self):
@@ -84,6 +106,37 @@ class Authentication(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_auth(self.auth_text().replace("a" * 64, "abcd"), config()["gateways"][1])
 
+    def test_fake_ip_rejected_in_auth_and_resolution(self):
+        self.assertTrue(is_fake_ip("198.18.0.1"))
+        self.assertTrue(is_fake_ip("198.19.255.254"))
+        self.assertFalse(is_fake_ip("198.20.0.1"))
+        with self.assertRaisesRegex(ValueError, "Fake-IP"):
+            parse_auth(
+                self.auth_text().replace(
+                    "RESOLVE=''", "RESOLVE='vpn-b.example.invalid:198.18.3.132'"
+                ),
+                config()["gateways"][1],
+            )
+        with patch("dual_vpn_router.auth.socket.gethostbyname", return_value="198.18.3.132"):
+            with self.assertRaisesRegex(RuntimeError, "Fake-IP"):
+                resolve_gateway("vpn-b.example.invalid")
+            with self.assertRaisesRegex(RuntimeError, "Fake-IP"):
+                presented_key("https://vpn-b.example.invalid:4443")
+            with (
+                patch("dual_vpn_router.auth.sys.stdin.isatty", return_value=True),
+                patch("dual_vpn_router.auth.keychain.read", return_value="synthetic-password"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Fake-IP"):
+                    authenticate(
+                        "/synthetic/openconnect",
+                        {
+                            "name": "b",
+                            "url": "https://vpn-b.example.invalid:4443",
+                            "username": "synthetic-user",
+                            "trust": "system",
+                        },
+                    )
+
     def test_keychain_password_then_interactive_otp_no_echo_or_cookie(self):
         with tempfile.TemporaryDirectory() as directory:
             fake = Path(directory) / "openconnect"
@@ -101,11 +154,11 @@ print("FINGERPRINT='sha256:" + "a" * 64 + "'")
 """
             )
             fake.chmod(0o700)
-            code = """from dual_vpn_router.auth import authenticate
-from dual_vpn_router import keychain
+            code = """from dual_vpn_router import auth, keychain
+auth.socket.gethostbyname = lambda host: "203.0.113.10"
 keychain.read = lambda gateway: "synthetic-password"
 keychain.write = lambda gateway, password: None
-result = authenticate(FAKE, {"name":"b", "url":"https://vpn-b.example.invalid:4443", "username":"synthetic-user", "trust":"system"})
+result = auth.authenticate(FAKE, {"name":"b", "url":"https://vpn-b.example.invalid:4443", "username":"synthetic-user", "trust":"system"})
 assert result["COOKIE"] == "synthetic-cookie"
 print("AUTH_OK", flush=True)
 """.replace("FAKE", repr(str(fake)))
@@ -212,6 +265,19 @@ class DNS(unittest.TestCase):
                 self.assertEqual(response[3] & 15, 2)
         finally:
             relay.close()
+
+    def test_build_query_and_fixed_port_relay(self):
+        packet = build_query("ERP.Corp.Example.", query_id=0x1234)
+        self.assertEqual(question_name(packet), "erp.corp.example")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        relay = Relay(config()["gateways"], lambda _: {"state": "disconnected"}, port=port)
+        try:
+            self.assertEqual(relay.port, port)
+        finally:
+            relay.udp.server_close()
+            relay.tcp.server_close()
 
 
 class NetworkOwnership(unittest.TestCase):

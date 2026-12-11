@@ -10,7 +10,20 @@ NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 DOMAIN = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\Z")
 
 
+def _validate_port(config, key):
+    value = config.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 65535:
+        raise ValueError(f"{key} must be an integer between 1024 and 65535.")
+    return value
+
+
 def validate(config):
+    dns_port = _validate_port(config, "dns_port")
+    proxy_port = _validate_port(config, "proxy_port")
+    if dns_port is not None and proxy_port is not None and dns_port == proxy_port:
+        raise ValueError("dns_port and proxy_port must use different ports.")
     gateways = config.get("gateways", [])
     if not isinstance(gateways, list) or not gateways:
         raise ValueError("Configure at least one gateway.")

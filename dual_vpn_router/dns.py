@@ -1,10 +1,20 @@
 """A private-domain DNS relay with per-tunnel upstream socket binding."""
 
 import ipaddress
+import os
 import socket
 import socketserver
 import struct
 import threading
+
+
+def build_query(name, query_id=None):
+    labels = [label for label in name.strip(".").lower().split(".") if label]
+    if not labels or any(len(label) > 63 for label in labels):
+        raise ValueError("Invalid DNS query name.")
+    encoded = b"".join(bytes([len(label)]) + label.encode("ascii") for label in labels) + b"\0"
+    qid = os.urandom(2) if query_id is None else struct.pack("!H", query_id)
+    return qid + b"\x01\x00\x00\x01" + b"\0" * 6 + encoded + b"\0\x01\0\x01"
 
 
 def question_name(packet):
@@ -122,7 +132,7 @@ def forward(packet, server, interface, tcp=False, port=53, bind=True):
 
 
 class Relay:
-    def __init__(self, gateways, state, upstream=forward, on_response=None):
+    def __init__(self, gateways, state, upstream=forward, on_response=None, port=0):
         self.gateways, self.state, self.upstream = gateways, state, upstream
         self.on_response = on_response
         relay = self
@@ -149,11 +159,13 @@ class Relay:
 
         class UDPServer(socketserver.ThreadingUDPServer):
             daemon_threads = True
+            allow_reuse_address = True
 
         class TCPServer(socketserver.ThreadingTCPServer):
             daemon_threads = True
+            allow_reuse_address = True
 
-        self.udp = UDPServer(("127.0.0.1", 0), UDP)
+        self.udp = UDPServer(("127.0.0.1", port), UDP)
         self.port = self.udp.server_address[1]
         try:
             self.tcp = TCPServer(("127.0.0.1", self.port), TCP)
